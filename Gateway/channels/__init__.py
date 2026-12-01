@@ -4,6 +4,7 @@
 config.yaml `channels.plugins` 声明模块路径，由 SessionManager 启动时加载。
 """
 
+from Gateway.channels.api import wire_channel  # noqa: F401  （接入门面）
 from Gateway.channels.base import Channel, ChannelMessage
 from Gateway.channels.registry import (
     create_channel,
@@ -23,6 +24,7 @@ __all__ = [
     "load_plugins",
     "register_channel",
     "registered_types",
+    "wire_channel",
     "TuiChannel",
     "QQBotChannel",
     "HaruNetChannel",

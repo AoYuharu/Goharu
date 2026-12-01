@@ -24,6 +24,7 @@ from configurationLoader import config
 
 from Core.error_report import load_error, register_error_listener, update_error
 from Gateway.channels import create_channel, load_plugins
+from Gateway.channels.api import wire_channel, write_env_var
 from Gateway.channels.base import ChannelMessage
 from Gateway.names import EXEC_LABEL, MAINT_LABEL, NET_NAME, nick_token
 from Gateway.prompt_sections import PromptSectionsOverlay
@@ -134,24 +135,6 @@ def _jsonable(value, _depth: int = 0):
     if callable(value):
         return f"<callable {getattr(value, '__name__', type(value).__name__)}>"
     return repr(value)[:200]
-
-
-def _write_env_var(key: str, value: str) -> None:
-    """行级写入仓库根 .env（保留其他行），供 harunet_set_password 持久化。"""
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
-    lines = (open(path, encoding="utf-8").read().splitlines()
-             if os.path.exists(path) else [])
-    out, found = [], False
-    for ln in lines:
-        if ln.strip().startswith(key + "="):
-            out.append(f"{key}={value}")
-            found = True
-        else:
-            out.append(ln)
-    if not found:
-        out.append(f"{key}={value}")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(out) + "\n")
 
 
 class SessionManager:
@@ -316,46 +299,15 @@ class SessionManager:
             )
             session.plan_gate = gate
             for ch_cfg in scfg.get("channels", []) or []:
-                params = dict(ch_cfg.get("params") or {})
-                if ch_cfg.get("type") == "tui" and self._tui_transport is not None:
-                    params["transport"] = self._tui_transport
-                ch = create_channel(
+                ch = wire_channel(
+                    session,
                     ch_cfg["type"],
                     ch_cfg.get("channel_id", ch_cfg["type"]),
-                    params,
+                    ch_cfg.get("params"),
+                    transport=(self._tui_transport
+                               if ch_cfg.get("type") == "tui" else None),
                 )
-                session.attach_channel(ch)
-                ch.bind(session.enqueue)
-                # 凭据/密码写回 .env 的能力（qqbot set_credentials 等）
-                if hasattr(ch, "set_env_writer"):
-                    ch.set_env_writer(_write_env_var)
-                # AskUser 答案回送（channel 文本/按钮作答 → question_manager 放行工具线程）
-                from Tools.question_manager import question_manager
-                ch.bind_answer(
-                    lambda rid, ans, _resolve=question_manager.resolve: _resolve(rid, ans))
-                # 高危命令确认：channel 按钮/文本作答 → confirmation_manager 放行/拒绝
-                from Tools.confirmation_manager import confirmation_manager
-                ch.bind_confirm(
-                    lambda cid, ok, _resolve=confirmation_manager.resolve: _resolve(cid, ok))
-                # SendFile 工具接线：有 "file" 能力的 channel 注册为该 type 的发送器
-                if "file" in ch.capabilities:
-                    from Tools.builtin import channel_tools
-
-                    def _sender(path_or_url, caption="", _ch=ch, channel_id=None,
-                                file_type=None):
-                        if channel_id and _ch.channel_id != channel_id:
-                            return False, f"channel_id 不匹配（本实例 {_ch.channel_id}）"
-                        ok = _ch.send_file(path_or_url, caption,
-                                           force_type=file_type)
-                        return ok, ("已受理发送" if ok else
-                                    "发送失败（无活跃会话/文件不存在/超 5MB）")
-
-                    channel_tools.register_channel_sender(ch.channel_type, _sender)
                 self._channel_session[id(ch)] = sid
-                try:
-                    ch.start()
-                except Exception as e:
-                    logger.error("channel %s start failed: %s", ch, e)
             self.sessions[sid] = session
             logger.info("session '%s' ready (max_messages=%s, channels=%s)",
                         sid, max_messages,
@@ -387,7 +339,7 @@ class SessionManager:
                 })
                 session.attach_channel(ch)
                 ch.bind(session.enqueue)
-                ch.set_env_writer(_write_env_var)   # harunet_set_password 写回 .env 用
+                ch.set_env_writer(write_env_var)   # harunet_set_password 写回 .env 用
                 ch.start()
                 self._harunet_channel = ch
                 # 网络话语权入队关卡（channel 之前）+ floor_* 工具句柄
